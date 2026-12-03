@@ -1,0 +1,102 @@
+name: Build ImmortalWrt-25.12 for x86_64
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "选择设备"
+        type: choice
+        options:
+          - ALL
+          - 2-7505
+          - 3-N4505
+        default: ALL
+
+env:
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  REPO_URL: https://github.com/immortalwrt/immortalwrt
+  REPO_BRANCH: openwrt-25.12
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.check.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@main
+      - id: check
+        run: sh .github/check.sh "${{ github.event.inputs.device }}" x86_64 >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.check.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@main
+
+      - name: Initialize environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo -E apt-get -qq update > /dev/null
+          sudo -E apt-get -qq install -y $(cat $GITHUB_WORKSPACE/openwrt-deplist) > /dev/null
+          sudo mkdir -p /workdir
+          sudo chown $USER:$GROUPS /workdir
+
+      - name: Clone source code
+        working-directory: /workdir
+        run: |
+          git clone $REPO_URL -b $REPO_BRANCH --single-branch --depth=1 openwrt
+          ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+          echo "FILE_DATE=$(date +"%Y%m%d")" >> $GITHUB_ENV
+
+      - name: Update & Install feeds
+        working-directory: ./openwrt
+        run: |
+          ./scripts/feeds update -a
+          bash $GITHUB_WORKSPACE/x86/64/diy/diy.sh
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Adjust source code for ${{ matrix.device }}
+        working-directory: ./openwrt
+        run: |
+          while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            patch -p1 -f < "$GITHUB_WORKSPACE/x86/64/${{ matrix.device }}/$p"
+          done <<< '${{ matrix.patches }}'
+
+      - name: Load ${{ matrix.device }} custom config
+        run: |
+          mv x86/64/${{ matrix.device }}/files x86/64/${{ matrix.device }}/.config openwrt/
+          chmod -R 755 openwrt/files
+
+      - name: Download package
+        working-directory: ./openwrt
+        run: |
+          make defconfig
+          make download -j$(( $(nproc) * 2 ))
+
+      - name: Compile ${{ matrix.device }} firmware
+        working-directory: ./openwrt
+        run: |
+          make -j$(( $(nproc) + 1 )) || make -j1 V=s
+          mv bin/targets/x86/64/*efi.img.gz ${{ matrix.device }}.img.gz
+
+      - name: Upload ${{ matrix.device }} firmware to release
+        run: |
+          tag="OpenWrt_x86_64_${{ env.FILE_DATE }}"
+          gh release create $tag --repo nantayo/My-OpenWrt --title "$tag" --notes "" 2> /dev/null || true
+          gh release upload $tag openwrt/${{ matrix.device }}.img.gz --repo nantayo/My-OpenWrt --clobber
+
+  cleanup:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Delete old releases
+        run: |
+          gh release list --repo nantayo/My-OpenWrt --limit 100 --json tagName --jq '.[] | .tagName | select(test("x86_64"))' | tail -n +3 | while read -r tag; do gh release delete "$tag" --repo nantayo/My-OpenWrt --cleanup-tag --yes; done
