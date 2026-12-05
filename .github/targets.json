@@ -1,0 +1,14 @@
+{
+  "airoha_an7583": {
+    "3-XG-040G-MF": { "input_key": "XG040GMF3" },
+    "4-XG-040G-MF": { "input_key": "XG040GMF4" }
+  },
+  "mediatek_filogic": {
+    "4-RAX3000M": { "input_key": "RAX3000M", "artifacts": ["*nand-preloader.bin|-bl2.bin", "*sysupgrade.itb|.itb"] },
+    "R30B1": { "input_key": "R30B1", "artifacts": ["*sysupgrade.bin|.bin"] }
+  },
+  "x86_64": {
+    "2-7505": { "input_key": "G7505", "patches": ["simplify-i915-firmware.patch", "simplify-intel-microcode.patch"] },
+    "3-N4505": { "input_key": "N4505", "patches": ["simplify-intel-microcode.patch"] }
+  }
+}
