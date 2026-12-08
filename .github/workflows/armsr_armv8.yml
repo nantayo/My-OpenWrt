@@ -1,0 +1,134 @@
+name: Build ImmortalWrt-25.12 for armsr_armv8
+
+on:
+  workflow_dispatch:
+
+env:
+  TZ: Asia/Shanghai
+  GH_TOKEN: ${{ secrets.UPSTREAM_TOKEN || secrets.GITHUB_TOKEN }}
+  DEBIAN_FRONTEND: noninteractive
+  REPO_URL: https://github.com/immortalwrt/immortalwrt
+  REPO_BRANCH: openwrt-25.12
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@main
+
+      - name: Generate kernel config
+        run: |
+          mkdir -p kernel/kernel-config
+          awk '/^[A-Za-z0-9_]+$/ {printf "s|^CONFIG_%s=.*|# CONFIG_%s is not set|\n", $1, $1}' "kernel/trim/6.18.list" | sed -f - "kernel/baseline/config-6.18" > "kernel/kernel-config/config-6.18"
+          sed -i 's|^CONFIG_EXTRA_FIRMWARE=.*|CONFIG_EXTRA_FIRMWARE="rtl_nic/rtl8156b-2.fw"|' "kernel/kernel-config/config-6.18"
+          echo 'CONFIG_EXTRA_FIRMWARE_DIR="/opt/kernel/compile-kernel/tools/config"' >> "kernel/kernel-config/config-6.18"
+
+      - name: Compile kernel
+        uses: ophub/amlogic-s9xxx-armbian@main
+        with:
+          build_target: kernel
+          kernel_version: 6.18.y
+          kernel_sign: -nantayo
+          kernel_config: kernel/kernel-config
+          docker_image: ophub/armbian-trixie:arm64
+
+      - name: Slim kernel bundle
+        if: ${{ env.PACKAGED_STATUS == 'success' && !cancelled() }}
+        run: |
+          set -e
+          cd "$PACKAGED_OUTPUTPATH"
+          bundle="$PACKAGED_OUTPUTTAGS.tar.gz"
+          sudo chown -R "$(id -u):$(id -g)" .
+          work="$(mktemp -d)"; tar -xzf "$bundle" -C "$work"
+          cd "$work/$PACKAGED_OUTPUTTAGS"
+          for b in boot-*.tar.gz; do
+            tar -tzf "$b" | grep -q '^initrd\.img-' || { echo "::error::$b 无 initrd.img-*，上游打包结构变了？"; exit 1; }
+            gunzip -c "$b" > /tmp/boot.tar
+            for f in $(tar -tf /tmp/boot.tar | grep '^initrd\.img-'); do tar --delete -f /tmp/boot.tar "$f"; done
+            gzip -9n -c /tmp/boot.tar > "$b"; echo "slimmed $b"
+          done
+          rm -v header-*.tar.gz || { echo "::error::缺 header-*.tar.gz，上游打包结构变了？"; exit 1; }
+          sha256sum --text *.tar.gz > sha256sums
+          cd "$work"; tar -czf "$PACKAGED_OUTPUTPATH/$bundle" "$PACKAGED_OUTPUTTAGS"
+          cd "$PACKAGED_OUTPUTPATH"; rm -rf "$work"
+          echo "packaged: $(stat -c %s "$bundle") bytes"
+
+      - name: Upload kernel to release
+        if: ${{ env.PACKAGED_STATUS == 'success' && !cancelled() }}
+        run: |
+          tag="kernel_flippy"
+          gh release create "$tag" --repo nantayo/My-OpenWrt --title "$tag" --notes "" 2>/dev/null || true
+          gh release upload "$tag" "${PACKAGED_OUTPUTPATH}/${PACKAGED_OUTPUTTAGS}.tar.gz" --repo nantayo/My-OpenWrt --clobber
+
+  build:
+    runs-on: ubuntu-24.04
+    needs: build-kernel
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@main
+
+      - name: Initialize environment
+        run: |
+          sudo -E apt-get -qq update > /dev/null
+          sudo -E apt-get -qq install -y $(cat $GITHUB_WORKSPACE/openwrt-deplist) > /dev/null
+          sudo mkdir -p /workdir
+          sudo chown "$(id -u):$(id -g)" /workdir
+
+      - name: Clone source code
+        working-directory: /workdir
+        run: |
+          git clone $REPO_URL -b $REPO_BRANCH --single-branch --depth=1 openwrt
+          ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+          echo "FILE_DATE=$(date +"%Y%m%d")" >> $GITHUB_ENV
+
+      - name: Update & Install feeds
+        working-directory: ./openwrt
+        run: |
+          ./scripts/feeds update -a
+          bash $GITHUB_WORKSPACE/armsr/armv8/diy/diy.sh
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Load MGV2000 custom config
+        run: |
+          mv armsr/armv8/MGV2000/.config openwrt/.config
+
+      - name: Download package
+        working-directory: ./openwrt
+        run: |
+          make defconfig
+          make download -j$(( $(nproc) * 2 ))
+
+      - name: Compile rootfs
+        working-directory: ./openwrt
+        run: |
+          make -j$(( $(nproc) + 1 )) || make -j1 V=s
+
+      - name: Package MGV2000 firmware
+        uses: ophub/amlogic-s9xxx-openwrt@main
+        with:
+          openwrt_path: openwrt/bin/targets/armsr/armv8/*rootfs.tar.gz
+          openwrt_board: s905l3b-e900v22e
+          kernel_repo: ${{ github.repository }}
+          kernel_usage: flippy
+          openwrt_kernel: 6.18.y
+          openwrt_size: 256/1024
+          builder_name: nantayo
+          openwrt_files: armsr/armv8/MGV2000/files
+
+      - name: Upload MGV2000 firmware to release
+        run: |
+          tag="OpenWrt_armsr_armv8_${{ env.FILE_DATE }}"
+          gh release create "$tag" --repo nantayo/My-OpenWrt --title "$tag" --notes "" 2>/dev/null || true
+          gh release upload "$tag" ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz --repo nantayo/My-OpenWrt --clobber
+
+  cleanup:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Delete old releases
+        run: |
+          gh release list --repo nantayo/My-OpenWrt --limit 100 --json tagName --jq '.[] | .tagName | select(test("armsr_armv8"))' | tail -n +3 | while read -r tag; do gh release delete "$tag" --repo nantayo/My-OpenWrt --cleanup-tag --yes; done
