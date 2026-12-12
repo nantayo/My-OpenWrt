@@ -1,0 +1,73 @@
+name: Build ImmortalWrt-25.12 for x86_64
+
+on:
+  workflow_dispatch:
+
+env:
+  TZ: Asia/Shanghai
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  DEBIAN_FRONTEND: noninteractive
+  REPO_URL: https://github.com/immortalwrt/immortalwrt
+  REPO_BRANCH: openwrt-25.12
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@main
+
+      - name: Initialize environment
+        run: |
+          sudo -E apt-get -qq update > /dev/null
+          sudo -E apt-get -qq install -y $(cat $GITHUB_WORKSPACE/openwrt-deplist) > /dev/null
+          sudo mkdir -p /workdir
+          sudo chown "$(id -u):$(id -g)" /workdir
+
+      - name: Clone source code
+        working-directory: /workdir
+        run: |
+          git clone $REPO_URL -b $REPO_BRANCH --single-branch --depth=1 openwrt
+          ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+          echo "FILE_DATE=$(date +"%Y%m%d")" >> $GITHUB_ENV
+
+      - name: Update & Install feeds
+        working-directory: ./openwrt
+        run: |
+          ./scripts/feeds update -a
+          bash $GITHUB_WORKSPACE/x86/64/diy/diy.sh
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Adjust source code
+        working-directory: ./openwrt
+        run: |
+          patch -p1 -f < $GITHUB_WORKSPACE/x86/64/2-7505/simplify-i915-firmware.patch
+          patch -p1 -f < $GITHUB_WORKSPACE/x86/64/2-7505/simplify-intel-microcode.patch
+
+      - name: Load 2-7505 custom config
+        run: |
+          mv x86/64/2-7505/files x86/64/2-7505/.config openwrt/
+          chmod -R 755 openwrt/files/etc/init.d
+
+      - name: Download package
+        working-directory: ./openwrt
+        run: |
+          make defconfig
+          make download -j$(( $(nproc) * 2 ))
+
+      - name: Compile 2-7505 firmware
+        working-directory: ./openwrt
+        run: |
+          make -j$(( $(nproc) + 1 )) || make -j1 V=s
+          mv bin/targets/x86/64/*efi.img.gz 2-7505.img.gz
+
+      - name: Upload 2-7505 firmware to release
+        run: |
+          tag="OpenWrt_x86_64_${{ env.FILE_DATE }}"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "$tag" --notes "" 2>/dev/null || true
+          gh release upload "$tag" openwrt/2-7505.img.gz --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Delete old releases
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[] | .tagName | select(test("x86_64"))' | tail -n +3 | while read -r tag; do gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes; done

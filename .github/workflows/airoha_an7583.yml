@@ -1,0 +1,76 @@
+name: Build PonWrt for airoha_an7583
+
+on:
+  workflow_dispatch:
+
+env:
+  TZ: Asia/Shanghai
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  DEBIAN_FRONTEND: noninteractive
+  REPO_URL: https://github.com/pbs05/ponwrt
+  REPO_BRANCH: master
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        device:
+          - 3-XG-040G-MF
+          - 4-XG-040G-MF
+    steps:
+      - name: Checkout
+        uses: actions/checkout@main
+
+      - name: Initialize environment
+        run: |
+          sudo -E apt-get -qq update > /dev/null
+          sudo -E apt-get -qq install -y $(cat $GITHUB_WORKSPACE/openwrt-deplist) > /dev/null
+          sudo mkdir -p /workdir
+          sudo chown "$(id -u):$(id -g)" /workdir
+
+      - name: Clone source code
+        working-directory: /workdir
+        run: |
+          git clone $REPO_URL -b $REPO_BRANCH --single-branch --depth=1 openwrt
+          ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+          echo "FILE_DATE=$(date +"%Y%m%d")" >> $GITHUB_ENV
+
+      - name: Update & Install feeds
+        working-directory: ./openwrt
+        run: |
+          ./scripts/feeds update -a
+          bash $GITHUB_WORKSPACE/airoha/an7583/diy/diy.sh
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Load ${{ matrix.device }} custom config
+        run: |
+          mv airoha/an7583/${{ matrix.device }}/files airoha/an7583/${{ matrix.device }}/.config openwrt/
+
+      - name: Download package
+        working-directory: ./openwrt
+        run: |
+          make defconfig
+          make download -j$(( $(nproc) * 2 ))
+
+      - name: Compile ${{ matrix.device }} firmware
+        working-directory: ./openwrt
+        run: |
+          make -j$(( $(nproc) + 1 )) || make -j1 V=s
+          mv bin/targets/airoha/an7583/*sysupgrade.itb ${{ matrix.device }}.itb
+
+      - name: Upload ${{ matrix.device }} firmware to release
+        run: |
+          tag="OpenWrt_airoha_an7583_${{ env.FILE_DATE }}"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "$tag" --notes "" 2>/dev/null || true
+          gh release upload "$tag" openwrt/${{ matrix.device }}.itb --repo "$GITHUB_REPOSITORY" --clobber
+
+  cleanup:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Delete old releases
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[] | .tagName | select(test("airoha_an7583"))' | tail -n +3 | while read -r tag; do gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes; done
