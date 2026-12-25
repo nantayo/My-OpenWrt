@@ -1,0 +1,46 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+
+WAIT=120
+
+wan_ready() {
+	ubus call network.interface.wan_6 status 2>/dev/null | grep -q '"ipv6-prefix"'
+}
+
+wait_for() {
+	local end=$(( $(date +%s) + $1 ))
+	shift
+	while [ "$(date +%s)" -lt "$end" ]; do
+		"$@" && return 0
+		sleep 5
+	done
+	return 1
+}
+
+start() {
+	(
+		/opt/smart.sh &
+		/opt/pfx.sh &
+
+		wait_for "$WAIT" ping -c1 -W1 192.168.2.2 >/dev/null 2>&1 || exit 0
+
+		/sbin/ifup wan
+		for i in 1 2 3; do
+			wait_for "$WAIT" wan_ready && break
+			[ "$i" -lt 3 ] || exit 0
+			/sbin/ifdown wan
+			/sbin/ifup wan
+		done
+
+		/etc/init.d/sysntpd restart
+
+		wait_for "$WAIT" uclient-fetch -T 5 -O /dev/null https://www.pixiv.net/ >/dev/null 2>&1
+
+		podman start Jellyfin MihoyoBBS OpenCode qBittorrent PeerBanHelper RSSHub
+	) &
+}
+
+stop() {
+	podman stop -i -t 5 RSSHub PeerBanHelper qBittorrent OpenCode Mumble MihoyoBBS Jellyfin
+}
