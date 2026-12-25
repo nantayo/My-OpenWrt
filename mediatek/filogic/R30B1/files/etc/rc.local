@@ -1,0 +1,9 @@
+# Put your custom commands here that should be executed once
+# the system init finished. By default this file does nothing.
+
+for service in dnsmasq firewall odhcpd; do
+	/etc/init.d/$service stop
+	/etc/init.d/$service disable
+done
+
+exit 0
