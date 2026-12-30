@@ -1,0 +1,7 @@
+config cloudflared 'config'
+	option enabled '1'
+	option token ''
+	option config '/mnt/mmcblk2p4/cloudflared/config.yml'
+	option origincert '/mnt/mmcblk2p4/cloudflared/cert.pem'
+	option protocol 'http2'
+	option loglevel 'info'

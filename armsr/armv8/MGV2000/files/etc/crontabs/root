@@ -1,0 +1,2 @@
+0 4 * * * fstrim -a
+*/30 17-19 * * * /mnt/mmcblk2p4/Share/tunnel/tunnel.sh
